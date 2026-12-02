@@ -1,0 +1,124 @@
+# Bonus – a local GitLab (official gitlab/gitlab-ce image, latest version) running
+# inside the K3d cluster, in the "gitlab" namespace.
+# The image bundles PostgreSQL, Redis, Gitaly, Puma and Nginx in a single pod,
+# which fits in the VM (the Helm chart no longer bundles PostgreSQL/Redis).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitlab-config
+  namespace: gitlab
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitlab-data
+  namespace: gitlab
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gitlab-logs
+  namespace: gitlab
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitlab
+  namespace: gitlab
+  labels:
+    app: gitlab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # only one pod may use the volumes at a time
+  selector:
+    matchLabels:
+      app: gitlab
+  template:
+    metadata:
+      labels:
+        app: gitlab
+    spec:
+      containers:
+        - name: gitlab
+          image: gitlab/gitlab-ce:latest
+          ports:
+            - containerPort: 8181
+          env:
+            # Used only on the very first start to set the root password.
+            - name: GITLAB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: gitlab-root
+                  key: password
+            - name: GITLAB_OMNIBUS_CONFIG
+              value: |
+                # The port in external_url is also the port GitLab's Nginx listens on.
+                external_url 'http://localhost:8181'
+                # Keep memory low: single Puma process, few Sidekiq threads, no monitoring.
+                puma['worker_processes'] = 0
+                sidekiq['concurrency'] = 5
+                prometheus_monitoring['enable'] = false
+                gitlab_rails['usage_ping_enabled'] = false
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gitlab
+            - name: data
+              mountPath: /var/opt/gitlab
+            - name: logs
+              mountPath: /var/log/gitlab
+          # The first start takes several minutes (database setup).
+          startupProbe:
+            httpGet:
+              path: /users/sign_in
+              port: 8181
+            periodSeconds: 10
+            failureThreshold: 90 # up to 15 minutes
+          readinessProbe:
+            httpGet:
+              path: /users/sign_in
+              port: 8181
+            periodSeconds: 15
+          resources:
+            requests:
+              memory: 3Gi
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: gitlab-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: gitlab-data
+        - name: logs
+          persistentVolumeClaim:
+            claimName: gitlab-logs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitlab
+  namespace: gitlab
+spec:
+  # LoadBalancer: k3d's load balancer receives port 8181 from the VM (see setup.sh).
+  # Inside the cluster, Argo CD reaches it at gitlab.gitlab.svc.cluster.local:8181.
+  type: LoadBalancer
+  selector:
+    app: gitlab
+  ports:
+    - port: 8181
+      targetPort: 8181
